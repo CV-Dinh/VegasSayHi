@@ -17,6 +17,8 @@
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
   <!-- HEIC Converter -->
   <script src="https://cdn.jsdelivr.net/npm/heic2any@0.0.4/dist/heic2any.min.js"></script>
+  <!-- JSZip for Batch Album Downloads -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
 
   <script>
     tailwind.config = {
@@ -276,13 +278,19 @@
 
       <!-- ================= TAB 4: TRIP ALBUM ================= -->
       <section id="view-album" class="tab-view hidden space-y-3.5">
-        <div class="px-1 flex items-center justify-between">
+        <div class="px-1 flex items-center justify-between gap-2">
           <h2 class="text-base font-extrabold text-white flex items-center gap-2">
             <i class="ph-fill ph-book-open text-gold-400 text-lg"></i> Trip Scrapbook
           </h2>
-          <button onclick="clearAllCheckinPhotos()" class="tap-effect text-[11px] px-2.5 py-1 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-300 font-semibold">
-            Clear
-          </button>
+          <div class="flex items-center gap-1.5">
+            <button id="btnDownloadAllPhotos" onclick="downloadAllAlbumMedia()" class="tap-effect text-[11px] px-2.5 py-1 rounded-lg bg-gold-500/15 border border-gold-500/35 text-gold-300 font-bold flex items-center gap-1 hover:bg-gold-500/25">
+              <i class="ph-bold ph-download-simple"></i>
+              <span>Download All</span>
+            </button>
+            <button onclick="clearAllCheckinPhotos()" class="tap-effect text-[11px] px-2.5 py-1 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-300 font-semibold">
+              Clear
+            </button>
+          </div>
         </div>
 
         <div class="glass-card rounded-2xl p-3 flex items-center justify-around text-center">
@@ -3346,6 +3354,121 @@
         },
         'Clear Scrapbook'
       );
+    }
+
+    function sanitizeDownloadFilename(str) {
+      return (str || 'Vegas_Moment')
+        .replace(/[^a-z0-9\-_ ]/gi, '')
+        .trim()
+        .replace(/\s+/g, '_')
+        .slice(0, 40) || 'Vegas_Moment';
+    }
+
+    function dataUrlToBlob(dataUrl) {
+      const parts = dataUrl.split(',');
+      const mimeMatch = parts[0].match(/:(.*?);/);
+      const mime = mimeMatch ? mimeMatch[1] : 'image/jpeg';
+      const binary = atob(parts[1]);
+      const len = binary.length;
+      const bytes = new Uint8Array(len);
+      for (let i = 0; i < len; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      return new Blob([bytes], { type: mime });
+    }
+
+    async function downloadAllAlbumMedia() {
+      const items = getFlattenedAlbumPhotos();
+      if (!items.length) {
+        showToast('No pictures to download yet!');
+        return;
+      }
+
+      const btn = document.getElementById('btnDownloadAllPhotos');
+      const btnText = btn ? btn.querySelector('span') : null;
+      if (btn) btn.disabled = true;
+      if (btnText) btnText.textContent = 'Zipping...';
+      showToast(`Preparing ${items.length} file${items.length > 1 ? 's' : ''}...`);
+
+      try {
+        // Fallback if JSZip is unavailable: download single or sequential files
+        if (typeof JSZip === 'undefined') {
+          for (let i = 0; i < items.length; i++) {
+            const item = items[i];
+            if (item.mediaType !== 'video' && item.dataUrl) {
+              const link = document.createElement('a');
+              link.href = item.dataUrl;
+              link.download = `${String(i + 1).padStart(2, '0')}_${sanitizeDownloadFilename(item.title)}.jpg`;
+              document.body.appendChild(link);
+              link.click();
+              document.body.removeChild(link);
+              await new Promise(r => setTimeout(r, 250));
+            }
+          }
+          showToast('Download started! 📥');
+          return;
+        }
+
+        const zip = new JSZip();
+        const folder = zip.folder('Vegas_Trip_Scrapbook');
+        let addedCount = 0;
+
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i];
+          const indexPrefix = String(i + 1).padStart(2, '0');
+          const safeTitle = sanitizeDownloadFilename(item.title);
+          const safeDate = sanitizeDownloadFilename(item.checkinTimestamp);
+
+          if (item.mediaType === 'video') {
+            const storyKey = item.photoId || item.id;
+            let videoBlob = null;
+            if (storyKey) {
+              const localBlob = await window.vegasPhotoDB.get('video_blob_' + storyKey);
+              if (localBlob instanceof Blob) videoBlob = localBlob;
+            }
+            if (!videoBlob && item.videoUrl) {
+              try {
+                const res = await fetch(item.videoUrl);
+                if (res.ok) videoBlob = await res.blob();
+              } catch (fetchErr) {}
+            }
+            if (videoBlob) {
+              const ext = (videoBlob.type && videoBlob.type.includes('quicktime')) ? 'mov' : 'mp4';
+              folder.file(`${indexPrefix}_${safeTitle}_${safeDate}.${ext}`, videoBlob);
+              addedCount++;
+            } else if (item.posterDataUrl) {
+              folder.file(`${indexPrefix}_${safeTitle}_${safeDate}_cover.jpg`, dataUrlToBlob(item.posterDataUrl));
+              addedCount++;
+            }
+          } else if (item.dataUrl) {
+            folder.file(`${indexPrefix}_${safeTitle}_${safeDate}.jpg`, dataUrlToBlob(item.dataUrl));
+            addedCount++;
+          }
+        }
+
+        if (addedCount === 0) {
+          showToast('No downloadable media found.');
+          return;
+        }
+
+        const zipBlob = await zip.generateAsync({ type: 'blob' });
+        const downloadUrl = URL.createObjectURL(zipBlob);
+        const link = document.createElement('a');
+        link.href = downloadUrl;
+        link.download = `Vegas_Trip_Scrapbook_${new Date().toISOString().slice(0, 10)}.zip`;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        setTimeout(() => URL.revokeObjectURL(downloadUrl), 5000);
+
+        showToast(`Downloaded ${addedCount} file${addedCount > 1 ? 's' : ''}! 📥`);
+      } catch (err) {
+        console.error('Batch download error:', err);
+        showToast('Could not create zip file.');
+      } finally {
+        if (btn) btn.disabled = false;
+        if (btnText) btnText.textContent = 'Download All';
+      }
     }
 
     function renderAlbumView() {
